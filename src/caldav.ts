@@ -11,6 +11,7 @@ import {
   type GatekeeperUser,
   type GatekeeperUserVerifier,
   type GatekeeperVendor as GatekeeperVendorIface,
+  type ObservationDescription,
   type ResourceConfiguratorFrame,
   type ResourceDescription,
   type SupportedResource,
@@ -23,6 +24,7 @@ import {
   htmlResponse,
 } from "@gadgets/gatekeeper-kit/connect-pages";
 import type { RenderedDescription } from "@gadgets/gatekeeper-kit/action-description";
+import { escapeObservationValue, observerAccessVerifier } from "@gadgets/gatekeeper-kit/observers";
 import { commitStagedCredentials, stageCredentials } from "@gadgets/gatekeeper-kit/credential-stage";
 import {
   constantTimeEqual,
@@ -55,13 +57,15 @@ import {
   type EventOp,
 } from "./events";
 import {
+  accountSubresource,
   CALDAV_ACCOUNT_RESOURCE,
   CALDAV_CALENDAR_RESOURCE,
   CALDAV_LOGO_URL,
   CALDAV_SUBSCRIPTION_RESOURCE,
+  connectionSubresource,
+  isReportedBy,
   parseResourceUrl,
   SUPPORTED_RESOURCES,
-  toAccountResourceUrl,
   toResourceUrl,
   toSubscriptionResourceUrl,
   type ResourceTarget,
@@ -90,13 +94,11 @@ import type {
 import { accountTypeBundle } from "./type-bundle";
 import TYPES_CODE from "./types.txt";
 import ACCOUNT_TYPES_CODE from "./account-types.txt";
-import type { CalDavAccountConfiguratorRpc } from "./configurator/caldav-account-configurator-types";
 import type { CalDavSubscriptionConfiguratorRpc } from "./configurator/caldav-subscription-configurator-types";
 import type {
   CalDavCalendarConfiguratorRpc,
   ConfiguratorOption,
 } from "./configurator/caldav-calendar-configurator-types";
-import CALDAV_ACCOUNT_CONFIGURATOR_HTML from "./generated/caldav-account-configurator-ui.txt";
 import CALDAV_SUBSCRIPTION_CONFIGURATOR_HTML from "./generated/caldav-subscription-configurator-ui.txt";
 import CALDAV_CALENDAR_CONFIGURATOR_HTML from "./generated/caldav-calendar-configurator-ui.txt";
 
@@ -120,6 +122,14 @@ function logFailure(event: string, error: unknown, fields: Partial<Omit<CalDavLo
   logger.error("calendar operation failed", {
     event, error, ...fields, code: error instanceof CalDavError ? error.code : undefined,
   });
+}
+
+// Every read authorizes through this, so none can omit what it disclosed (the shared type still
+// makes `subresources` optional).
+function authorize(
+    queue: Pick<RpcStub<ApprovalQueue>, "authorizeObservation">,
+    description: ObservationDescription & { subresources: string[] }): Promise<void> {
+  return queue.authorizeObservation(description);
 }
 
 function getBaseUrl(env: Env): string {
@@ -354,6 +364,20 @@ type AccountIdentity = {
   displayName?: string;
 };
 
+/** See `UserAccount.getReadIdentity`. */
+export type ReadIdentity = {
+  connected: boolean;
+  /** The CalDAV account, as reads report it (see `accountSubresource`). A subscription has none. */
+  account?: string;
+};
+
+/** The one method observer checks need of a `UserAccount` (a DO stub in production, a fake in tests). */
+type IdentitySource = { getReadIdentity(): Promise<ReadIdentity> };
+
+function notConnected(): CalDavError {
+  return new CalDavError("AUTH_REQUIRED", "The calendar account is not connected.");
+}
+
 type CompleteConnectionResult =
   | { kind: "ok"; handoff: ConnectHandoff }
   | { kind: "invalid_nonce" }
@@ -515,6 +539,16 @@ export class UserAccount extends DurableObject<Env> {
     return grant;
   }
 
+  /**
+   * What this connection is, for observer checks. Answers rather than throws while nothing is
+   * connected, since an error's code does not survive the call back to the asker.
+   */
+  async getReadIdentity(): Promise<ReadIdentity> {
+    const grant = this.#storedGrant();
+    if (!grant) return { connected: false };
+    return grant.kind === "caldav" ? { connected: true, account: accountSubresource(grant) } : { connected: true };
+  }
+
   /** Called when the server answers 401: the password was revoked or changed. */
   async noteCredentialsExpired(): Promise<void> {
     if (this.ctx.storage.kv.get<boolean>("expiredNotified")) return;
@@ -605,7 +639,9 @@ export class CalDavGatekeeperUserImpl extends WorkerEntrypoint<Env, CalDavUserIm
         ? "This connection is a subscribed calendar link; bind the subscribed calendar instead."
         : "This connection is a calendar account; bind one of its calendars instead.");
     }
-    const props: CalDavGatekeeperImplProps = { userObjectId: this.ctx.props.userObjectId, target };
+    const props: CalDavGatekeeperImplProps = {
+      userObjectId: this.ctx.props.userObjectId, target, reportsSubresources: true,
+    };
     return {
       class: this.ctx.exports.CalDavGatekeeperImpl({ props }),
       resource: target.kind === "account" ? CALDAV_ACCOUNT_RESOURCE
@@ -614,14 +650,13 @@ export class CalDavGatekeeperUserImpl extends WorkerEntrypoint<Env, CalDavUserIm
   }
 
   async startResourceConfigurator(resourceUrlPattern: string): Promise<ResourceConfiguratorFrame> {
-    if (resourceUrlPattern === CALDAV_CALENDAR_RESOURCE.urlPattern) {
+    // One card, one picker: the whole account or one of its calendars.
+    if (resourceUrlPattern === CALDAV_CALENDAR_RESOURCE.urlPattern ||
+        resourceUrlPattern === CALDAV_ACCOUNT_RESOURCE.urlPattern) {
       return {
         iframeHtml: CALDAV_CALENDAR_CONFIGURATOR_HTML,
         ui: new RpcStub(new CalDavCalendarConfiguratorUI(this.#userAccount())),
       };
-    }
-    if (resourceUrlPattern === CALDAV_ACCOUNT_RESOURCE.urlPattern) {
-      return { iframeHtml: CALDAV_ACCOUNT_CONFIGURATOR_HTML, ui: new RpcStub(new CalDavAccountConfiguratorUI()) };
     }
     if (resourceUrlPattern === CALDAV_SUBSCRIPTION_RESOURCE.urlPattern) {
       return {
@@ -656,16 +691,69 @@ export class CalDavGatekeeperUserImpl extends WorkerEntrypoint<Env, CalDavUserIm
     return {};
   }
 
-  /** Strategy A (see CalDavGatekeeperImpl.addObserver): never consulted, but must resolve. */
   @skipRpcValidation()
   async getVerifier(): Promise<Fetcher<GatekeeperUserVerifier>> {
-    return this.ctx.exports.CalDavVerifier({});
+    const props: CalDavVerifierProps = { userObjectId: this.ctx.props.userObjectId };
+    return this.ctx.exports.CalDavVerifier({ props });
   }
 }
 
+// ---------------------------------------------------------------------------
+// Verifier -- names what an observer's own connection is. Calendars are personal and CalDAV has no
+// way to ask whether another account can see one, so a collaborator passes only when their own
+// connection is to the same account on the same server (two people sharing one account, say). A
+// subscription has no account, so only the connection that holds it passes.
+
+/** Absent on a verifier minted before reads reported subresources. */
+type CalDavVerifierProps = { userObjectId?: string };
+
+/** The verifier's vendor-specific method, which `CalDavGatekeeperImpl.verifyObserverAccess` calls. */
+export interface CalDavVerifierApi extends GatekeeperUserVerifier {
+  /** Every subresource ID this observer's connection may read. */
+  identities(): Promise<string[]>;
+}
+
 @validateRpc()
-export class CalDavVerifier extends WorkerEntrypoint<Env> implements GatekeeperUserVerifier {
+export class CalDavVerifier extends WorkerEntrypoint<Env, CalDavVerifierProps> implements CalDavVerifierApi {
   verify(): void {}
+
+  async identities(): Promise<string[]> {
+    const { userObjectId } = this.ctx.props ?? {};
+    // Indeterminate, not a denial: the check fails visibly instead of answering for nobody.
+    if (!userObjectId) throw new Error("This calendar connection's verifier does not name its account.");
+    return observerIdentities(
+      userObjectId, this.ctx.exports.UserAccount.get(this.ctx.exports.UserAccount.idFromString(userObjectId)));
+  }
+}
+
+/** What one connection may read: itself, and the CalDAV account behind it when it has one. */
+export async function observerIdentities(userObjectId: string, account: IdentitySource): Promise<string[]> {
+  const identity = await account.getReadIdentity();
+  // Indeterminate too: what a connection with nothing behind it could read cannot be told.
+  if (!identity.connected) throw notConnected();
+  return [connectionSubresource(userObjectId), ...(identity.account === undefined ? [] : [identity.account])];
+}
+
+const VERIFY_OBSERVER_ACCESS = observerAccessVerifier({
+  hasCollectionAccess: async (verifier: Fetcher<CalDavVerifierApi>, subresources) => {
+    const own = new Set(await verifier.identities());
+    return subresources.map(id => own.has(id));
+  },
+});
+
+/**
+ * `verifyObserverAccess()` for one binding: an observer may see a read when their own connection
+ * holds every ID it reported. Nothing is stored, and no provider is asked.
+ */
+export async function verifyObservers(
+    binding: { userObjectId: string; target: ResourceTarget },
+    observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+    subresources: string[]): Promise<{ allowedObserverIds: string[] }> {
+  // Refuse an ID this binding never reports rather than guessing what it names.
+  if (!subresources.every(id => isReportedBy(binding, id))) {
+    throw new Error("This calendar connection was asked about a resource it never reported.");
+  }
+  return VERIFY_OBSERVER_ACCESS(observers, subresources);
 }
 
 // ---------------------------------------------------------------------------
@@ -694,13 +782,6 @@ export class CalDavCalendarConfiguratorUI extends RpcTarget implements CalDavCal
 }
 
 @validateRpc()
-export class CalDavAccountConfiguratorUI extends RpcTarget implements CalDavAccountConfiguratorRpc {
-  async resourceUrl(): Promise<string> {
-    return toAccountResourceUrl();
-  }
-}
-
-@validateRpc()
 export class CalDavSubscriptionConfiguratorUI extends RpcTarget implements CalDavSubscriptionConfiguratorRpc {
   async resourceUrl(): Promise<string> {
     return toSubscriptionResourceUrl();
@@ -710,7 +791,16 @@ export class CalDavSubscriptionConfiguratorUI extends RpcTarget implements CalDa
 // ---------------------------------------------------------------------------
 // Gatekeeper DO — one binding: either one calendar or the whole account.
 
-type CalDavGatekeeperImplProps = { userObjectId: string; target: ResourceTarget };
+export type CalDavGatekeeperImplProps = {
+  userObjectId: string;
+  target: ResourceTarget;
+  /**
+   * Set on every binding minted since reads began reporting `subresources`: such a binding has no
+   * legacy observer history (see getHistoricalSubresources). Absent on older bindings, whose props
+   * an earlier version minted.
+   */
+  reportsSubresources?: true;
+};
 
 type ActionKindTag = "create" | "update" | "delete";
 
@@ -791,12 +881,31 @@ export class CalDavGatekeeperImpl extends DurableObject<Env, CalDavGatekeeperImp
     return [];
   }
 
+  /**
+   * What every read through this binding reports. A subscription names its connection; an account
+   * or one-calendar binding names the CalDAV account, since one calendar narrows what the binding
+   * can reach but is not shared any differently from the rest of the account. Resolved per read,
+   * and throws while nothing is connected.
+   */
+  #subresources: ReadSubresources = async () => {
+    const { userObjectId, target } = this.ctx.props;
+    if (target.kind === "subscription") return [connectionSubresource(userObjectId)];
+    const identity = await this.#userAccount().getReadIdentity();
+    if (!identity.connected) throw notConnected();
+    if (identity.account === undefined) {
+      throw new CalDavError("INVALID_RESOURCE", "This connection is a subscribed calendar link, not a CalDAV account.");
+    }
+    return [identity.account];
+  };
+
   async startSession(approvalQueue: RpcStub<ApprovalQueue>): Promise<CalDavSession | CalDavAccountSession> {
     const target = this.ctx.props.target;
-    if (target.kind === "account") return new CalDavAccountSessionImpl(approvalQueue.dup(), this.#store());
+    if (target.kind === "account") {
+      return new CalDavAccountSessionImpl(approvalQueue.dup(), this.#store(), this.#subresources);
+    }
     return new CalDavSessionImpl(
       approvalQueue.dup(), this.#backend(),
-      target.kind === "subscription" ? SUBSCRIPTION_CALENDAR_ID : target.calendarId);
+      target.kind === "subscription" ? SUBSCRIPTION_CALENDAR_ID : target.calendarId, this.#subresources);
   }
 
   /** Action ids being applied in this instance, so a concurrent second approval can't apply twice. */
@@ -826,17 +935,54 @@ export class CalDavGatekeeperImpl extends DurableObject<Env, CalDavGatekeeperImp
     };
   }
 
-  /**
-   * Observer tracking — strategy A (private-only). Calendars are personal, and CalDAV offers no way
-   * to check whether a different connected account can see the same calendar (collection URLs are
-   * per-account even for shared calendars), so no collaborator may observe this binding's reads.
-   */
+  async verifyObserverAccess(
+      observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+      subresources: string[]): Promise<{ allowedObserverIds: string[] }> {
+    return verifyObservers(this.ctx.props, observers, subresources);
+  }
+
+  // Required, though the current Gatekeeper interface does not declare it. Read-only.
+  async getHistoricalSubresources(): Promise<string[]> {
+    return historicalSubresources(this.ctx.props, this.#userAccount());
+  }
+
   async addObserver(_id: string, _user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
-    throw new Error("This calendar cannot be shared with other users: only the person who connected it may observe it.");
+    admitObserver(this.ctx.props);
   }
 
   async removeObserver(_id: string): Promise<void> {}
 }
+
+/**
+ * `addObserver()` for one binding. A binding minted since reads began reporting subresources
+ * needs no admission check: every read names what it disclosed, and verifyObserverAccess() decides
+ * who may see it.
+ *
+ * An older binding keeps the check it always had, private-only: its past reads reported nothing,
+ * so until the Workshop imports getHistoricalSubresources() this refusal is all that protects
+ * them.
+ */
+export function admitObserver(binding: Pick<CalDavGatekeeperImplProps, "reportsSubresources">): void {
+  if (binding.reportsSubresources) return;
+  throw new Error("This calendar cannot be shared with other users: only the person who connected it may observe it.");
+}
+
+/**
+ * What a binding minted before reads reported subresources may have disclosed. Nothing recorded
+ * what it read, so the export is the whole account it reads, which admits exactly whom that
+ * account's reads admit now. With the account gone it cannot be named, so the export falls back
+ * to this connection, which admits nobody else.
+ */
+export async function historicalSubresources(
+    binding: CalDavGatekeeperImplProps, account: IdentitySource): Promise<string[]> {
+  if (binding.reportsSubresources) return [];
+  const connection = connectionSubresource(binding.userObjectId);
+  if (binding.target.kind === "subscription") return [connection];
+  return [(await account.getReadIdentity()).account ?? connection];
+}
+
+/** Resolves the subresource IDs a session's reads report (see CalDavGatekeeperImpl). */
+export type ReadSubresources = () => Promise<string[]>;
 
 // ---------------------------------------------------------------------------
 // Sessions
@@ -880,12 +1026,16 @@ export class CalDavSessionImpl extends RpcTarget implements CalDavSession {
   #approvalQueue: RpcStub<ApprovalQueue>;
   #store: SessionBackend;
   #calendarId: string;
+  #subresources: ReadSubresources;
 
-  constructor(approvalQueue: RpcStub<ApprovalQueue>, store: SessionBackend, calendarId: string) {
+  constructor(
+      approvalQueue: RpcStub<ApprovalQueue>, store: SessionBackend, calendarId: string,
+      subresources: ReadSubresources) {
     super();
     this.#approvalQueue = approvalQueue;
     this.#store = store;
     this.#calendarId = calendarId;
+    this.#subresources = subresources;
   }
 
   [Symbol.dispose]() {
@@ -894,14 +1044,21 @@ export class CalDavSessionImpl extends RpcTarget implements CalDavSession {
 
   async getCurrentTime(): Promise<CalDavTimeContext> {
     const calendar = await this.#store.calendar(this.#calendarId);
+    // The clock is nobody's, but the zone it is told in is the calendar's own setting.
+    await authorize(this.#approvalQueue, {
+      title: "Read calendar time zone",
+      description: `Read the current time in the time zone of the "${escapeObservationValue(calendar.name)}" calendar.`,
+      subresources: await this.#subresources(),
+    });
     return describeNow(Date.now(), calendar.timeZone ?? "UTC");
   }
 
   async getCalendar(): Promise<CalDavCalendarInfo> {
     const calendar = await this.#store.calendar(this.#calendarId);
-    await this.#approvalQueue.authorizeObservation({
+    await authorize(this.#approvalQueue, {
       title: "Read calendar details",
       description: `Read the details of the "${calendar.name}" calendar.`,
+      subresources: await this.#subresources(),
     });
     return toInfo(calendar);
   }
@@ -910,9 +1067,10 @@ export class CalDavSessionImpl extends RpcTarget implements CalDavSession {
     const window = toWindow(opts);
     const calendar = await this.#store.calendar(this.#calendarId);
     const events = await this.#store.listEvents(calendar, window, opts.includeDescriptions ?? false);
-    await this.#approvalQueue.authorizeObservation({
+    await authorize(this.#approvalQueue, {
       title: "List calendar events",
       description: `Read ${events.length} event(s) on "${calendar.name}" from ${describeWindow(window)}.`,
+      subresources: await this.#subresources(),
     });
     return events;
   }
@@ -973,11 +1131,13 @@ export class CalDavSessionImpl extends RpcTarget implements CalDavSession {
 export class CalDavAccountSessionImpl extends RpcTarget implements CalDavAccountSession {
   #approvalQueue: RpcStub<ApprovalQueue>;
   #store: CalendarStore;
+  #subresources: ReadSubresources;
 
-  constructor(approvalQueue: RpcStub<ApprovalQueue>, store: CalendarStore) {
+  constructor(approvalQueue: RpcStub<ApprovalQueue>, store: CalendarStore, subresources: ReadSubresources) {
     super();
     this.#approvalQueue = approvalQueue;
     this.#store = store;
+    this.#subresources = subresources;
   }
 
   [Symbol.dispose]() {
@@ -989,21 +1149,29 @@ export class CalDavAccountSessionImpl extends RpcTarget implements CalDavAccount
     const counts = new Map<string, number>();
     for (const zone of zones) counts.set(zone, (counts.get(zone) ?? 0) + 1);
     const commonest = [...counts].toSorted((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0];
+    // The clock is nobody's, but the zone it is told in comes from the account's calendars.
+    await authorize(this.#approvalQueue, {
+      title: "Read calendar time zone",
+      description: "Read the current time in the time zone most of the account's calendars use.",
+      subresources: await this.#subresources(),
+    });
     return describeNow(Date.now(), commonest?.[0] ?? "UTC");
   }
 
   async listCalendars(): Promise<CalDavCalendarInfo[]> {
     const calendars = await this.#store.calendars();
-    await this.#approvalQueue.authorizeObservation({
+    await authorize(this.#approvalQueue, {
       title: "List calendars",
       description: `Listed ${calendars.length} calendar(s).`,
+      subresources: await this.#subresources(),
     });
     return calendars.map(toInfo);
   }
 
   async getCalendar(calendarId: string): Promise<CalDavSession> {
     await this.#store.calendar(calendarId); // throws for an unknown id
-    return new CalDavSessionImpl(this.#approvalQueue.dup(), this.#store, calendarId);
+    // The calendar's own reads report the account too: narrowing to it changes no sharing rule.
+    return new CalDavSessionImpl(this.#approvalQueue.dup(), this.#store, calendarId, this.#subresources);
   }
 
   async #allEvents(window: { startMs: number; endMs: number }, includeDescriptions: boolean): Promise<CalDavEvent[]> {
@@ -1020,9 +1188,10 @@ export class CalDavAccountSessionImpl extends RpcTarget implements CalDavAccount
   async listEvents(opts: CalDavListEventsOptions): Promise<CalDavEvent[]> {
     const window = toWindow(opts);
     const events = await this.#allEvents(window, opts.includeDescriptions ?? false);
-    await this.#approvalQueue.authorizeObservation({
+    await authorize(this.#approvalQueue, {
       title: "List calendar events",
       description: `Read ${events.length} event(s) across all calendars from ${describeWindow(window)}.`,
+      subresources: await this.#subresources(),
     });
     return events;
   }
@@ -1050,9 +1219,10 @@ export class CalDavAccountSessionImpl extends RpcTarget implements CalDavAccount
       if (last && interval.start <= last.end) last.end = Math.max(last.end, interval.end);
       else merged.push({ ...interval });
     }
-    await this.#approvalQueue.authorizeObservation({
+    await authorize(this.#approvalQueue, {
       title: "Read busy time",
       description: `Read busy time (no event details) across all calendars from ${describeWindow(window)}.`,
+      subresources: await this.#subresources(),
     });
     return merged.filter(block => block.end > block.start)
       .map(block => ({ start: new Date(block.start), end: new Date(block.end) }));

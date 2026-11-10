@@ -87,6 +87,12 @@ so resource URLs use the fixed synthetic host `caldav.local` (as Home Assistant 
 `homeassistant.local`). `calendarId` is the calendar collection's last path segment. These URL
 patterns are deployed identity — don't change them.
 
+A calendar account has one connect card: its picker (`HierarchyPicker`) offers all calendars at
+once or one of them, so the one-calendar type is `groupedWith` the whole-account type and both
+share `src/configurator/caldav-calendar-configurator-ui.tsx`. The picker's values are the resource
+URLs themselves, so a known URL pre-fills it, and it offers only the types the Workshop accepts
+(`acceptedResourceUrlPatterns`). A subscription has nothing to choose; its card is a notice.
+
 ## Design notes
 
 - **Events and ids.** A one-off event's `id`, and a repeating event's `seriesId`, is its CalDAV
@@ -118,8 +124,25 @@ patterns are deployed identity — don't change them.
   memory, not its storage, since feeds routinely exceed the 128 KiB value limit; a cold start
   refetches. `splitFeedObjects()` divides the feed into one object per UID so the same reader,
   recurrence expansion, and override handling serve feeds and CalDAV objects alike.
-- **Observers.** Strategy A (private-only): CalDAV offers no per-observer access oracle, so
-  bindings can't be shared.
+- **Observers.** Every read reports a subresource ID (`src/resource.ts`), and
+  `verifyObserverAccess()` decides which collaborators may see it by asking each one's
+  `CalDavVerifier` what their own connection is.
+  - An account or one-calendar binding reports the account:
+    `server/<origin of the server URL>/calendar-home/<calendar home URL>`. Calendars are private:
+    a collaborator passes only when their own connection is to the same account on the same
+    server. One calendar narrows what a binding reaches, not who may see it, and CalDAV offers no
+    way to check another account's access to a shared calendar, so there are no per-calendar rules.
+    The server is part of the identity because users choose it; reconnecting through a different
+    server address therefore changes the ID, and earlier reads then admit nobody new.
+  - A subscription reports `connection/<id of the object storing it>`. The link is a secret, so
+    neither it nor a digest of it goes into an ID, and there is no account to compare: only the
+    connection that holds the subscription passes, which is nobody but its owner. A collaborator
+    who subscribed to the same link separately is still denied.
+  - A check that cannot be decided (an observer who is not connected) throws instead of denying.
+  - Bindings made before reads reported IDs stay private-only: their `addObserver()` still
+    refuses everyone, and `getHistoricalSubresources()` exports their account (or their
+    connection, for a subscription or an account that is gone). Bindings made since carry
+    `reportsSubresources: true`, admit without a check, and have no history.
 - **Self-describing bindings.** The Workshop names a chat binding with a quick model that sees only
   `describe().title`, so a calendar's title is `Calendar: <name>` (and a whole-account binding's is
   `All calendars: <user>`). A bare name like "Personal" gets bound as something like
@@ -141,7 +164,8 @@ vp run -F gatekeeper-caldav --no-cache build   # configurator UIs + tsc
 
 Tests use mocked `fetch` and need no credentials. They cover iCalendar parsing and round-trips,
 time zones and VTIMEZONE generation, recurrence expansion, the event operations, CalDAV discovery
-and requests, simulation and apply, resources, and the configurators. Nothing here has run against
+and requests, simulation and apply, resources, what each read reports and who may observe it, and
+the configurators. Nothing here has run against
 a live iCloud account; the consuming starter's post-deploy verification checklist covers that.
 
 ## Current scope

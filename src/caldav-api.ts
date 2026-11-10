@@ -6,6 +6,7 @@
  * Every function throws `CalDavError`; nothing here knows about sessions or approvals.
  */
 
+import { createLogger } from "@gadgets/observability/logger";
 import { CalDavError, errorForStatus } from "./errors";
 import { utcStamp } from "./ical";
 import { isValidObjectName } from "./events";
@@ -21,6 +22,10 @@ import {
   propKey,
   type MultistatusResponse,
 } from "./xml";
+
+const logger = createLogger<{ vendorId: string; method: string; serverHost: string; status: number }>({
+  component: "gatekeeper.caldav.api", vendorId: "caldav",
+});
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -100,9 +105,9 @@ async function davFetch(request: DavRequest, credentials: Credentials, fetchImpl
         redirect: "manual",
       });
     } catch (error) {
-      console.warn("caldav-upstream-error", JSON.stringify({
-        method: request.method, path: new URL(url).pathname, error: String(error),
-      }));
+      logger.warn("could not reach the CalDAV server", {
+        event: "upstream.unreachable", error, method: request.method, serverHost: new URL(url).hostname,
+      });
       throw new CalDavError("UPSTREAM_UNAVAILABLE", "Could not reach the CalDAV server.", { cause: error });
     }
     if (response.status >= 300 && response.status < 400 && response.headers.get("Location")) {
@@ -115,33 +120,18 @@ async function davFetch(request: DavRequest, credentials: Credentials, fetchImpl
       continue;
     }
     if (!response.ok && !request.allow?.includes(response.status)) {
-      await logFailedResponse(request, url, response);
+      // Only what cannot hold calendar data: paths name calendars and events, and headers and
+      // bodies carry them.
+      logger.warn("the CalDAV server refused a request", {
+        event: "upstream.refused", method: request.method, serverHost: new URL(url).hostname,
+        status: response.status,
+      });
+      await response.body?.cancel();
       throw errorForStatus(response.status);
     }
     return { response, url };
   }
   throw new CalDavError("UPSTREAM_UNAVAILABLE", "The CalDAV server redirected too many times.");
-}
-
-const LOGGED_BODY_CHARS = 4000;
-
-/**
- * Logs a failed CalDAV response for Workers Logs: servers explain rejections (a stale ETag, event
- * data they refuse) only in the body. Never logs credentials; drops Set-Cookie.
- */
-async function logFailedResponse(request: DavRequest, url: string, response: Response): Promise<void> {
-  let responseBody: string;
-  try {
-    responseBody = (await response.text()).slice(0, LOGGED_BODY_CHARS);
-  } catch (error) {
-    responseBody = `<unreadable: ${String(error)}>`;
-  }
-  const responseHeaders = Object.fromEntries([...response.headers].filter(([name]) => name.toLowerCase() !== "set-cookie"));
-  console.warn("caldav-upstream-error", JSON.stringify({
-    method: request.method, path: new URL(url).pathname, status: response.status,
-    requestHeaders: request.headers, responseHeaders, responseBody,
-    requestBody: request.body?.slice(0, LOGGED_BODY_CHARS),
-  }));
 }
 
 async function multistatus(request: DavRequest, credentials: Credentials, fetchImpl: FetchLike): Promise<{ responses: MultistatusResponse[]; url: string }> {
